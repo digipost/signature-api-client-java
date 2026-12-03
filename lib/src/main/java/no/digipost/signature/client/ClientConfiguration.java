@@ -8,14 +8,19 @@ import no.digipost.signature.client.core.Sender;
 import no.digipost.signature.client.core.SignatureJob;
 import no.digipost.signature.client.core.WithSignatureServiceRootUrl;
 import no.digipost.signature.client.core.internal.MaySpecifySender;
+import no.digipost.signature.client.core.internal.configuration.ApacheHttpClientBearerTokenConfigurer;
 import no.digipost.signature.client.core.internal.configuration.ApacheHttpClientBuilderConfigurer;
+import no.digipost.signature.client.core.internal.configuration.ApacheHttpClientOrganizationCertificateTlsConfigurer;
 import no.digipost.signature.client.core.internal.configuration.ApacheHttpClientProxyConfigurer;
-import no.digipost.signature.client.core.internal.configuration.ApacheHttpClientSslConfigurer;
 import no.digipost.signature.client.core.internal.configuration.ApacheHttpClientUserAgentConfigurer;
 import no.digipost.signature.client.core.internal.configuration.Configurer;
+import no.digipost.signature.client.core.internal.oauth.MutualTlsTokenProvider;
 import no.digipost.signature.client.security.CertificateChainValidation;
 import no.digipost.signature.client.security.KeyStoreConfig;
 import no.digipost.signature.client.security.OrganizationNumberValidation;
+import no.digipost.signature.client.security.oauth.ClientId;
+import no.digipost.signature.client.security.oauth.OAuthConfiguration;
+import no.digipost.signature.client.security.oauth.Scope;
 import org.apache.hc.client5.http.classic.HttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
 import org.apache.hc.core5.http.HttpHeaders;
@@ -28,9 +33,11 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -52,28 +59,29 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
     public static final String MANDATORY_USER_AGENT = "posten-signature-api-client-java/" + ClientMetadata.VERSION + " (" + JAVA_DESCRIPTION + ")";
 
 
-
     private final MaySpecifySender defaultSender;
     private final URI serviceRoot;
     private final KeyStoreConfig keyStoreConfig;
-    private final Configurer<HttpClientBuilder> defaultHttpClientConfigurer;
-    private final Configurer<HttpClientBuilder> httpClientForDocumentDownloadsConfigurer;
+    private final Configurer<HttpClientBuilder> signatureApiHttpClientConfigurer;
+    private final Configurer<HttpClientBuilder> documentDownloadsHttpClientConfigurer;
     private final Iterable<DocumentBundleProcessor> documentBundleProcessors;
     private final Clock clock;
 
 
-
     private ClientConfiguration(
-            MaySpecifySender defaultSender, URI serviceRoot, KeyStoreConfig keyStoreConfig,
-            Configurer<HttpClientBuilder> defaultHttpClientConfigurer,
+            MaySpecifySender defaultSender,
+            URI serviceRoot,
+            KeyStoreConfig keyStoreConfig,
+            Configurer<HttpClientBuilder> signatureApiHttpClientConfigurer,
             Configurer<HttpClientBuilder> httpClientForDocumentDownloadsConfigurer,
-            Iterable<DocumentBundleProcessor> documentBundleProcessors, Clock clock) {
+            Iterable<DocumentBundleProcessor> documentBundleProcessors,
+            Clock clock) {
 
         this.keyStoreConfig = keyStoreConfig;
         this.defaultSender = defaultSender;
         this.serviceRoot = serviceRoot;
-        this.defaultHttpClientConfigurer = defaultHttpClientConfigurer;
-        this.httpClientForDocumentDownloadsConfigurer = httpClientForDocumentDownloadsConfigurer;
+        this.signatureApiHttpClientConfigurer = signatureApiHttpClientConfigurer;
+        this.documentDownloadsHttpClientConfigurer = httpClientForDocumentDownloadsConfigurer;
         this.documentBundleProcessors = documentBundleProcessors;
         this.clock = clock;
     }
@@ -107,18 +115,22 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
     @Override
     public HttpClient httpClientForDocumentDownloads() {
         HttpClientBuilder httpClientBuilder = HttpClientBuilder.create();
-        httpClientForDocumentDownloadsConfigurer.applyTo(httpClientBuilder);
+        documentDownloadsHttpClientConfigurer.applyTo(httpClientBuilder);
         return httpClientBuilder.build();
     }
 
     public HttpClient defaultHttpClient() {
         HttpClientBuilder httpClientBuilder = HttpClientBuilder.create();
-        defaultHttpClientConfigurer.applyTo(httpClientBuilder);
+        signatureApiHttpClientConfigurer.applyTo(httpClientBuilder);
         return httpClientBuilder.build();
     }
 
     /**
-     * Build a new {@link ClientConfiguration}.
+     * Start setting up a new {@link ClientConfiguration}. Authenticates to the API with the organization
+     * certificate by default. It is recommended to {@link Builder#useOAuth(Function) use OAuth}
+     * when building the configuration.
+     *
+     * @param keystore the organization certificate
      */
     public static Builder builder(KeyStoreConfig keystore) {
         return new Builder(keystore);
@@ -130,12 +142,14 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         private final KeyStoreConfig keyStoreConfig;
 
         final ApacheHttpClientUserAgentConfigurer userAgentConfigurer = new ApacheHttpClientUserAgentConfigurer(MANDATORY_USER_AGENT);
-        private final ApacheHttpClientSslConfigurer sslConfigurer;
-        private final ApacheHttpClientBuilderConfigurer defaultHttpClientConfigurer;
-        private final ApacheHttpClientBuilderConfigurer httpClientForDocumentDownloadsConfigurer;
-        private Configurer<HttpClientBuilder> proxyConfigurer = Configurer.notConfigured();
+        private final ApacheHttpClientOrganizationCertificateTlsConfigurer organizationCertificateTls;
+        private final ApacheHttpClientBuilderConfigurer signatureApiHttpClientConfigurer;
+        private final ApacheHttpClientBuilderConfigurer documentDownloadsHttpClientConfigurer;
+        private Configurer<HttpClientBuilder> proxyForAccessTokenEndpointConfigurer = Configurer.notConfigured();
+        private Configurer<HttpClientBuilder> proxyForSignatureApiConfigurer = Configurer.notConfigured();
 
         private ServiceEnvironment serviceEnvironment = ServiceEnvironment.PRODUCTION;
+        private Function<? super ServiceEnvironment, Optional<OAuthConfiguration>> oAuthConfigResolver = env -> Optional.empty();
         private MaySpecifySender defaultSender = NO_SPECIFIED_SENDER;
         private List<DocumentBundleProcessor> documentBundleProcessors = new ArrayList<>();
         private Clock clock = Clock.systemDefaultZone();
@@ -143,15 +157,14 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
 
         private Builder(KeyStoreConfig keyStoreConfig) {
             this.keyStoreConfig = keyStoreConfig;
-            this.sslConfigurer = new ApacheHttpClientSslConfigurer(keyStoreConfig, serviceEnvironment);
-            this.defaultHttpClientConfigurer = new ApacheHttpClientBuilderConfigurer()
-                    .connectionManager(sslConfigurer)
+            this.organizationCertificateTls = new ApacheHttpClientOrganizationCertificateTlsConfigurer(keyStoreConfig, serviceEnvironment);
+            // TLS is configured when building, as it depends on how to authenticate with the API
+            this.signatureApiHttpClientConfigurer = new ApacheHttpClientBuilderConfigurer()
                     .socketTimeout(Duration.ofSeconds(5))
                     .connectTimeout(Duration.ofSeconds(5))
                     .connectionRequestTimeout(Duration.ofSeconds(5))
                     .responseArrivalTimeout(Duration.ofSeconds(10));
-            this.httpClientForDocumentDownloadsConfigurer = new ApacheHttpClientBuilderConfigurer()
-                    .connectionManager(sslConfigurer)
+            this.documentDownloadsHttpClientConfigurer = new ApacheHttpClientBuilderConfigurer()
                     .socketTimeout(Duration.ofSeconds(5))
                     .connectTimeout(Duration.ofSeconds(10))
                     .connectionRequestTimeout(Duration.ofSeconds(10))
@@ -164,7 +177,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
 
         public Builder serviceEnvironment(UnaryOperator<ServiceEnvironment> updateServiceEnvironment) {
             this.serviceEnvironment = updateServiceEnvironment.apply(this.serviceEnvironment);
-            this.sslConfigurer.trust(serviceEnvironment);
+            this.organizationCertificateTls.trust(serviceEnvironment);
             return this;
         }
 
@@ -180,13 +193,48 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         }
 
         /**
-         * Set URI to proxy host to be used by the client. Only the
-         * scheme, host, and port of the URI is used, any other parts are ignored.
+         * Set URI to proxy host to be used by the client.
+         * Only the scheme (optional, defaults to http), host, and port of the URI is used,
+         * any other parts are ignored.
          *
          * @param proxyHostUri the proxy host URI
          */
         public Builder proxyHost(URI proxyHostUri) {
-            this.proxyConfigurer = new ApacheHttpClientProxyConfigurer(HttpHost.create(proxyHostUri));
+            return proxyHostForAccessTokenEndpoint(proxyHostUri)
+                    .proxyHostForSignatureApi(proxyHostUri);
+        }
+
+        /**
+         * Set URI to proxy host to be used for specifically requesting OAuth access tokens.
+         * Only the scheme (optional, defaults to http), host, and port of the URI is used,
+         * any other parts are ignored.
+         * <p>
+         * Prefer using {@link #proxyHost(URI)} to configure the client to use one proxy host for
+         * <em>all</em> its network communication, unless you have a specific need to configure
+         * a proxy for this <em>specifically</em>.
+         *
+         * @param proxyHostUri the proxy host URI
+         * @see #proxyHost(URI)
+         */
+        public Builder proxyHostForAccessTokenEndpoint(URI proxyHostUri) {
+            this.proxyForAccessTokenEndpointConfigurer = new ApacheHttpClientProxyConfigurer(HttpHost.create(proxyHostUri));
+            return this;
+        }
+
+        /**
+         * Set URI to proxy host to be used for specifically the Signature service API.
+         * Only the scheme (optional, defaults to http), host, and port of the URI is used,
+         * any other parts are ignored.
+         * <p>
+         * Prefer using {@link #proxyHost(URI)} to configure the client to use one proxy host for
+         * <em>all</em> its network communication, unless you have a specific need to configure
+         * a proxy for this <em>specifically</em>.
+         *
+         * @param proxyHostUri the proxy host URI
+         * @see #proxyHost(URI)
+         */
+        public Builder proxyHostForSignatureApi(URI proxyHostUri) {
+            this.proxyForSignatureApiConfigurer = new ApacheHttpClientProxyConfigurer(HttpHost.create(proxyHostUri));
             return this;
         }
 
@@ -202,6 +250,52 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
             this.defaultSender = MaySpecifySender.specifiedAs(sender);
             return this;
         }
+
+        /**
+         * Use OAuth for authentication to use the API, which is managed in
+         * Digipost's self-service portal for managing certificates and clients.
+         * This is recommended for all integrations. See the
+         * <a href="https://signering-docs.readthedocs.io/en/latest/client-integration/create-client-configuration.html">docs</a>
+         * for how to set it up.
+         * <p>
+         * The client certificate is still required to acquire access tokens and sign
+         * document bundles. Tokens are cached per built configuration, so build it once and reuse it.
+         * <p>
+         * The API is reached on {@link ServiceEnvironment.OAuthDefaults#signatureServiceRootUrl() its own domain}
+         * with standard TLS, and the API's certificate is validated against the JVM's default trust store.
+         *
+         * @param clientId the assigned client ID for the configured OAuth client
+         * @param scope the scope for the configured OAuth client
+         *
+         * @see #useOAuth(Function)
+         */
+        public Builder useOAuth(ClientId clientId, Scope scope) {
+            return useOAuth(env -> new OAuthConfiguration(env.oAuth(), clientId, scope));
+        }
+
+
+        /**
+         * Use OAuth for authentication to use the API, which is managed in
+         * Digipost's self-service portal for managing certificates and clients.
+         * This is recommended for all integrations. See the
+         * <a href="https://signering-docs.readthedocs.io/en/latest/client-integration/create-client-configuration.html">docs</a>
+         * for how to set it up.
+         * <p>
+         * The client certificate is still required to acquire access tokens and sign
+         * document bundles. Tokens are cached per built configuration, so build it once and reuse it.
+         * <p>
+         * The API is reached on {@link ServiceEnvironment.OAuthDefaults#signatureServiceRootUrl() its own domain}
+         * with standard TLS, and the API's certificate is validated against the JVM's default trust store.
+         *
+         * @param oAuthConfigResolver use the configured {@link ServiceEnvironment} to derive the
+         *                            configuration to use to acquire access tokens
+         */
+        public Builder useOAuth(Function<? super ServiceEnvironment, OAuthConfiguration> oAuthConfigResolver) {
+            this.oAuthConfigResolver = oAuthConfigResolver.andThen(Optional::of);
+            this.serviceEnvironment = serviceEnvironment.withServiceUrl(serviceEnvironment.oAuth().signatureServiceRootUrl());
+            return this;
+        }
+
 
         /**
          * Customize the {@link HttpHeaders#USER_AGENT User-Agent} header value to include the
@@ -221,7 +315,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * @param timeouts the timeouts to set
          */
         public Builder timeouts(Consumer<? super TimeoutsConfigurer> timeouts) {
-            timeouts.accept(defaultHttpClientConfigurer);
+            timeouts.accept(signatureApiHttpClientConfigurer);
             return this;
         }
 
@@ -233,7 +327,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * @param timeouts the timeouts to set
          */
         public Builder timeoutsForDocumentDownloads(Consumer<? super TimeoutsConfigurer> timeouts) {
-            timeouts.accept(httpClientForDocumentDownloadsConfigurer);
+            timeouts.accept(documentDownloadsHttpClientConfigurer);
             return this;
         }
 
@@ -245,7 +339,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * @param connectionPool the {@link ConnectionPoolConfigurer connection pool configuration API}
          */
         public Builder connectionPool(Consumer<? super ConnectionPoolConfigurer> connectionPool) {
-            connectionPool.accept(defaultHttpClientConfigurer);
+            connectionPool.accept(signatureApiHttpClientConfigurer);
             return this;
         }
 
@@ -257,7 +351,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * @param connectionPool the {@link ConnectionPoolConfigurer connection pool configuration API}
          */
         public Builder connectionPoolForDocumentDownloads(Consumer<? super ConnectionPoolConfigurer> connectionPool) {
-            connectionPool.accept(httpClientForDocumentDownloadsConfigurer);
+            connectionPool.accept(documentDownloadsHttpClientConfigurer);
             return this;
         }
 
@@ -269,7 +363,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * on the library's <a href="https://github.com/digipost/signature-api-client-java/issues">web site on GitHub</a>.
          */
         public Builder apacheHttpClient(Consumer<? super ApacheHttpClientConfigurer> apacheHttpClientConfigurer) {
-            apacheHttpClientConfigurer.accept(this.defaultHttpClientConfigurer);
+            apacheHttpClientConfigurer.accept(this.signatureApiHttpClientConfigurer);
             return this;
         }
 
@@ -281,7 +375,7 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * on the library's <a href="https://github.com/digipost/signature-api-client-java/issues">web site on GitHub</a>.
          */
         public Builder apacheHttpClientForDocumentDownloads(Consumer<? super ApacheHttpClientConfigurer> apacheHttpClientConfigurer) {
-            apacheHttpClientConfigurer.accept(this.httpClientForDocumentDownloadsConfigurer);
+            apacheHttpClientConfigurer.accept(this.documentDownloadsHttpClientConfigurer);
             return this;
         }
 
@@ -296,7 +390,8 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          * {@link #clock(Clock)} before calling this method if that is desired.
          * <p>
          * The <em>reference_from_job</em> part is only included if the job is given such a reference using
-         * {@link no.digipost.signature.client.direct.DirectJob.Builder#withReference(UUID) DirectJob.Builder.withReference(..)} or {@link no.digipost.signature.client.portal.PortalJob.Builder#withReference(UUID) PortalJob.Builder.withReference(..)}.
+         * {@link no.digipost.signature.client.direct.DirectJob.Builder#withReference(UUID) DirectJob.Builder.withReference(..)}
+         * or {@link no.digipost.signature.client.portal.PortalJob.Builder#withReference(UUID) PortalJob.Builder.withReference(..)}.
          * Any character in the reference other than {@code A-Z}, {@code a-z}, {@code 0-9}, {@code .}, {@code _} and {@code -},
          * as well as sequences of two or more dots, are replaced with {@code _} in the file name.
          *
@@ -342,7 +437,9 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         /**
          * Override the validation of the server's certificate. This method is mainly
          * intended for tests if you need to override (or even disable) the default
-         * validation that the server identifies itself as "Posten Bring AS".
+         * validation that the server identifies itself as "Posten Bring AS". Applies only when
+         * authenticating with the organization certificate, as the API's certificate is validated
+         * against the JVM's default trust store when {@link #useOAuth(Function) using OAuth}.
          *
          * Calling this method for a production deployment is probably <em>not</em> what you intend to do!
          *
@@ -350,13 +447,14 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          */
         public Builder serverCertificateTrustStrategy(CertificateChainValidation certificateChainValidation) {
             LOG.warning("Overriding server certificate TrustStrategy! This should NOT be done for any integration with Posten signering.");
-            this.sslConfigurer.certificatChainValidation(certificateChainValidation);
+            this.organizationCertificateTls.certificatChainValidation(certificateChainValidation);
             return this;
         }
 
         /**
          * Allows for overriding which {@link Clock} is used to convert between Java and XML,
-         * may be useful for e.g. automated tests.
+         * may be useful for e.g. automated tests. The clock is also used to determine
+         * when to refresh OAuth access tokens.
          * <p>
          * Uses the {@link Clock#systemDefaultZone() system clock with default time zone}
          * if not specified.
@@ -367,15 +465,36 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         }
 
         public ClientConfiguration build() {
-            Configurer<HttpClientBuilder> commonConfig = userAgentConfigurer.andThen(proxyConfigurer);
+            return oAuthConfigResolver.apply(serviceEnvironment)
+                .map(oAuthConfiguration -> {
+                    MutualTlsTokenProvider tokenProvider = MutualTlsTokenProvider.create(
+                            oAuthConfiguration, keyStoreConfig, userAgentConfigurer.andThen(proxyForAccessTokenEndpointConfigurer), clock);
+                    Configurer<HttpClientBuilder> apiConfig = userAgentConfigurer
+                            .andThen(proxyForSignatureApiConfigurer)
+                            .andThen(new ApacheHttpClientBearerTokenConfigurer(tokenProvider::getToken, tokenProvider::invalidate));
 
-            return new ClientConfiguration(defaultSender, serviceEnvironment.signatureServiceRootUrl(), keyStoreConfig,
-                    commonConfig.andThen(defaultHttpClientConfigurer), commonConfig.andThen(httpClientForDocumentDownloadsConfigurer),
-                    documentBundleProcessors, clock);
+                    return new ClientConfiguration(defaultSender,
+                            serviceEnvironment.signatureServiceRootUrl(),
+                            keyStoreConfig,
+                            apiConfig.andThen(signatureApiHttpClientConfigurer),
+                            apiConfig.andThen(documentDownloadsHttpClientConfigurer),
+                            documentBundleProcessors,
+                            clock);
+                })
+                .orElseGet(() -> {
+                    Configurer<HttpClientBuilder> apiConfig = userAgentConfigurer.andThen(proxyForSignatureApiConfigurer);
+
+                    return new ClientConfiguration(defaultSender,
+                            serviceEnvironment.signatureServiceRootUrl(),
+                            keyStoreConfig,
+                            apiConfig.andThen(signatureApiHttpClientConfigurer.connectionManager(organizationCertificateTls)),
+                            apiConfig.andThen(documentDownloadsHttpClientConfigurer.connectionManager(organizationCertificateTls)),
+                            documentBundleProcessors,
+                            clock);
+                });
         }
 
     }
-
 
 
 
