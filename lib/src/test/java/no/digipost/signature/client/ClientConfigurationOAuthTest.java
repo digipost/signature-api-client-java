@@ -128,11 +128,10 @@ class ClientConfigurationOAuthTest {
             new ServiceEnvironment("Custom", unitTestEnv.signatureServiceRootUrl(), unitTestEnv.certificatePaths());
         ClientConfiguration.Builder customEnvironmentWithoutTokenEndpoint = ClientConfiguration.builder(CLIENT_KEYSTORE)
                 .serviceEnvironment(serviceEnvWithNoTokenEndpoint)
-                .defaultSender(new Sender("123456789"))
-                .useOAuth(OAUTH_CLIENT_ID, OAUTH_SCOPE);
+                .defaultSender(new Sender("123456789"));
 
         ConfigurationException thrown = assertThrows(
-                ConfigurationException.class, customEnvironmentWithoutTokenEndpoint::build);
+                ConfigurationException.class, () -> customEnvironmentWithoutTokenEndpoint.useOAuth(OAUTH_CLIENT_ID, OAUTH_SCOPE));
         assertThat(thrown, where(Throwable::getMessage, containsString("does not specify an OAuth configuration")));
     }
 

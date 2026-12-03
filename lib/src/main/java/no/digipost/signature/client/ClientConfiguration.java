@@ -33,6 +33,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -144,10 +145,11 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         private final ApacheHttpClientOrganizationCertificateTlsConfigurer organizationCertificateTls;
         private final ApacheHttpClientBuilderConfigurer signatureApiHttpClientConfigurer;
         private final ApacheHttpClientBuilderConfigurer documentDownloadsHttpClientConfigurer;
-        private Configurer<HttpClientBuilder> proxyConfigurer = Configurer.notConfigured();
+        private Configurer<HttpClientBuilder> proxyForAccessTokenEndpointConfigurer = Configurer.notConfigured();
+        private Configurer<HttpClientBuilder> proxyForSignatureApiConfigurer = Configurer.notConfigured();
 
         private ServiceEnvironment serviceEnvironment = ServiceEnvironment.PRODUCTION;
-        private Function<? super ServiceEnvironment, OAuthConfiguration> oAuthConfigResolver;
+        private Function<? super ServiceEnvironment, Optional<OAuthConfiguration>> oAuthConfigResolver = env -> Optional.empty();
         private MaySpecifySender defaultSender = NO_SPECIFIED_SENDER;
         private List<DocumentBundleProcessor> documentBundleProcessors = new ArrayList<>();
         private Clock clock = Clock.systemDefaultZone();
@@ -191,13 +193,48 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         }
 
         /**
-         * Set URI to proxy host to be used by the client. Only the
-         * scheme, host, and port of the URI is used, any other parts are ignored.
+         * Set URI to proxy host to be used by the client.
+         * Only the scheme (optional, defaults to http), host, and port of the URI is used,
+         * any other parts are ignored.
          *
          * @param proxyHostUri the proxy host URI
          */
         public Builder proxyHost(URI proxyHostUri) {
-            this.proxyConfigurer = new ApacheHttpClientProxyConfigurer(HttpHost.create(proxyHostUri));
+            return proxyHostForAccessTokenEndpoint(proxyHostUri)
+                    .proxyHostForSignatureApi(proxyHostUri);
+        }
+
+        /**
+         * Set URI to proxy host to be used for specifically requesting OAuth access tokens.
+         * Only the scheme (optional, defaults to http), host, and port of the URI is used,
+         * any other parts are ignored.
+         * <p>
+         * Prefer using {@link #proxyHost(URI)} to configure the client to use one proxy host for
+         * <em>all</em> its network communication, unless you have a specific need to configure
+         * a proxy for this <em>specifically</em>.
+         *
+         * @param proxyHostUri the proxy host URI
+         * @see #proxyHost(URI)
+         */
+        public Builder proxyHostForAccessTokenEndpoint(URI proxyHostUri) {
+            this.proxyForAccessTokenEndpointConfigurer = new ApacheHttpClientProxyConfigurer(HttpHost.create(proxyHostUri));
+            return this;
+        }
+
+        /**
+         * Set URI to proxy host to be used for specifically the Signature service API.
+         * Only the scheme (optional, defaults to http), host, and port of the URI is used,
+         * any other parts are ignored.
+         * <p>
+         * Prefer using {@link #proxyHost(URI)} to configure the client to use one proxy host for
+         * <em>all</em> its network communication, unless you have a specific need to configure
+         * a proxy for this <em>specifically</em>.
+         *
+         * @param proxyHostUri the proxy host URI
+         * @see #proxyHost(URI)
+         */
+        public Builder proxyHostForSignatureApi(URI proxyHostUri) {
+            this.proxyForSignatureApiConfigurer = new ApacheHttpClientProxyConfigurer(HttpHost.create(proxyHostUri));
             return this;
         }
 
@@ -254,7 +291,8 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
          *                            configuration to use to acquire access tokens
          */
         public Builder useOAuth(Function<? super ServiceEnvironment, OAuthConfiguration> oAuthConfigResolver) {
-            this.oAuthConfigResolver = oAuthConfigResolver;
+            this.oAuthConfigResolver = oAuthConfigResolver.andThen(Optional::of);
+            this.serviceEnvironment = serviceEnvironment.withServiceUrl(serviceEnvironment.oAuth().signatureServiceRootUrl());
             return this;
         }
 
@@ -427,32 +465,33 @@ public final class ClientConfiguration implements ASiCEConfiguration, WithSignat
         }
 
         public ClientConfiguration build() {
-            final Configurer<HttpClientBuilder> commonConfig = userAgentConfigurer.andThen(proxyConfigurer);
+            return oAuthConfigResolver.apply(serviceEnvironment)
+                .map(oAuthConfiguration -> {
+                    MutualTlsTokenProvider tokenProvider = MutualTlsTokenProvider.create(
+                            oAuthConfiguration, keyStoreConfig, userAgentConfigurer.andThen(proxyForAccessTokenEndpointConfigurer), clock);
+                    Configurer<HttpClientBuilder> apiConfig = userAgentConfigurer
+                            .andThen(proxyForSignatureApiConfigurer)
+                            .andThen(new ApacheHttpClientBearerTokenConfigurer(tokenProvider::getToken, tokenProvider::invalidate));
 
-            final URI serviceRoot;
-            final Configurer<HttpClientBuilder> apiConfig;
-            if (oAuthConfigResolver != null) {
-                serviceRoot = serviceEnvironment.oAuth().signatureServiceRootUrl();
+                    return new ClientConfiguration(defaultSender,
+                            serviceEnvironment.signatureServiceRootUrl(),
+                            keyStoreConfig,
+                            apiConfig.andThen(signatureApiHttpClientConfigurer),
+                            apiConfig.andThen(documentDownloadsHttpClientConfigurer),
+                            documentBundleProcessors,
+                            clock);
+                })
+                .orElseGet(() -> {
+                    Configurer<HttpClientBuilder> apiConfig = userAgentConfigurer.andThen(proxyForSignatureApiConfigurer);
 
-                // The token client gets commonConfig only, as it must not send a bearer token itself
-                MutualTlsTokenProvider tokenProvider = MutualTlsTokenProvider.create(
-                        oAuthConfigResolver.apply(serviceEnvironment), keyStoreConfig, commonConfig, clock);
-                apiConfig = commonConfig.andThen(new ApacheHttpClientBearerTokenConfigurer(tokenProvider::getToken, tokenProvider::invalidate));
-            } else {
-                serviceRoot = serviceEnvironment.signatureServiceRootUrl();
-                apiConfig = commonConfig;
-                signatureApiHttpClientConfigurer.connectionManager(organizationCertificateTls);
-                documentDownloadsHttpClientConfigurer.connectionManager(organizationCertificateTls);
-            }
-
-            return new ClientConfiguration(defaultSender,
-                    serviceRoot,
-                    keyStoreConfig,
-                    apiConfig.andThen(signatureApiHttpClientConfigurer),
-                    apiConfig.andThen(documentDownloadsHttpClientConfigurer),
-                    documentBundleProcessors,
-                    clock
-            );
+                    return new ClientConfiguration(defaultSender,
+                            serviceEnvironment.signatureServiceRootUrl(),
+                            keyStoreConfig,
+                            apiConfig.andThen(signatureApiHttpClientConfigurer.connectionManager(organizationCertificateTls)),
+                            apiConfig.andThen(documentDownloadsHttpClientConfigurer.connectionManager(organizationCertificateTls)),
+                            documentBundleProcessors,
+                            clock);
+                });
         }
 
     }
