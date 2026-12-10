@@ -77,16 +77,16 @@
                 <plugin>
                     <groupId>org.codehaus.mojo</groupId>
                     <artifactId>versions-maven-plugin</artifactId>
-                    <version>2.23.0</version>
+                    <version>2.26.0</version>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-enforcer-plugin</artifactId>
-                    <version>3.6.3</version>
+                    <version>3.7.0</version>
                     <configuration>
                         <rules>
                             <requireMavenVersion>
-                                <version>3.8.1</version>
+                                <version>3.9.0</version>
                             </requireMavenVersion>
                         </rules>
                     </configuration>
@@ -101,5 +101,111 @@
         <url>https://github.com/digipost/signature-api-client-java/</url>
         <tag>HEAD</tag>
     </scm>
+
+    <profiles>
+        <profile>
+            <id>display-updates</id>
+            <build>
+                <defaultGoal>versions:display-dependency-updates versions:display-plugin-updates</defaultGoal>
+                <pluginManagement>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.codehaus.mojo</groupId>
+                            <artifactId>versions-maven-plugin</artifactId>
+                            <configuration>
+                                <!--
+                                    We ignore checking "managed versions" and just check the ones we directly
+                                    declare as our dependencies. There should be no reason to manage and possibly
+                                    upgrade transitive dependencies (dependencies pulled in by our dependencies)
+                                    unless they contain vulnerabilities, and upgrading our own direct dependencies
+                                    does not themselves upgrade any vulnerable non-direct dependencies. We use
+                                    other mechanisms to discover vulnerable dependencies present anywhere in
+                                    the dependency tree.
+                                -->
+                                <processDependencyManagement>false</processDependencyManagement>
+
+                                <ruleSet>
+                                    <ignoreVersions>
+                                        <ignoreVersion>
+                                            <!-- Ignore alpha versions -->
+                                            <type>regex</type>
+                                            <version>.+(?i)alpha(?-i).*</version>
+                                        </ignoreVersion>
+                                        <ignoreVersion>
+                                            <!-- Ignore beta versions -->
+                                            <type>regex</type>
+                                            <version>.+(?i)beta(?-i).*</version>
+                                        </ignoreVersion>
+                                        <ignoreVersion>
+                                            <!-- Yet another random "just wing it" beta pattern -->
+                                            <type>regex</type>
+                                            <version>.+-B\d\d?.*</version>
+                                        </ignoreVersion>
+                                        <ignoreVersion>
+                                            <!-- Ignore release candidates -->
+                                            <type>regex</type>
+                                            <version>.+-(?i)rc(?-i).*</version>
+                                        </ignoreVersion>
+                                        <ignoreVersion>
+                                            <!-- Ignore milestone versions -->
+                                            <type>regex</type>
+                                            <version>.+-[mM]\d+.*</version>
+                                        </ignoreVersion>
+                                        <ignoreVersion>
+                                            <!-- No idea what this is. Milestone Release? -->
+                                            <type>regex</type>
+                                            <version>.+[-\.]MR</version>
+                                        </ignoreVersion>
+                                    </ignoreVersions>
+                                    <rules>
+                                        <rule>
+                                            <groupId>com.github.tomakehurst</groupId>
+                                            <ignoreVersions>
+                                                <ignoreVersion>
+                                                    <!-- Wiremock v2 for Java 8 compatibility -->
+                                                    <type>range</type>
+                                                    <version>[3,)</version>
+                                                </ignoreVersion>
+                                            </ignoreVersions>
+                                        </rule>
+                                        <rule>
+                                            <groupId>nl.jqno.equalsverifier</groupId>
+                                            <ignoreVersions>
+                                                <ignoreVersion>
+                                                    <!-- Equalsverifier v3 for Java 8 compatibility -->
+                                                    <type>range</type>
+                                                    <version>[4,)</version>
+                                                </ignoreVersion>
+                                            </ignoreVersions>
+                                        </rule>
+                                        <rule>
+                                            <groupId>org.junit.jupiter</groupId>
+                                            <ignoreVersions>
+                                                <ignoreVersion>
+                                                    <!-- JUnit v5 for Java 8 compatibility -->
+                                                    <type>range</type>
+                                                    <version>[6,)</version>
+                                                </ignoreVersion>
+                                            </ignoreVersions>
+                                        </rule>
+                                        <rule>
+                                            <groupId>org.mockito</groupId>
+                                            <ignoreVersions>
+                                                <ignoreVersion>
+                                                    <!-- Mockito v4 for Java 8 compatibility -->
+                                                    <type>range</type>
+                                                    <version>[5,)</version>
+                                                </ignoreVersion>
+                                            </ignoreVersions>
+                                        </rule>
+                                    </rules>
+                                </ruleSet>
+                            </configuration>
+                        </plugin>
+                    </plugins>
+                </pluginManagement>
+            </build>
+        </profile>
+    </profiles>
 
 </project>
