@@ -1,6 +1,5 @@
 package no.digipost.signature.client.core.internal.oauth;
 
-import no.digipost.signature.client.ScopedSystemProperties;
 import no.digipost.signature.client.TestClientCertificateRecordingServer;
 import no.digipost.signature.client.core.exceptions.HttpIOException;
 import no.digipost.signature.client.core.internal.configuration.Configurer;
@@ -16,6 +15,7 @@ import java.time.Clock;
 import java.util.List;
 import java.util.Optional;
 
+import static no.digipost.DiggExceptions.runUnchecked;
 import static no.digipost.signature.client.TestKonfigurasjon.CLIENT_KEYSTORE;
 import static no.digipost.signature.client.TestServerCertificate.LOCALHOST;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -35,11 +35,11 @@ class MutualTlsTokenProviderClientCertificateTest {
 
     @Test
     void presentsTheClientCertificateToTheTokenEndpoint() {
-        try (TestClientCertificateRecordingServer tokenEndpoint = startTokenEndpoint();
-                ScopedSystemProperties trustingLocalhost = LOCALHOST.setupTrustBySystemProperties()) {
+        try (TestClientCertificateRecordingServer tokenEndpoint = startTokenEndpoint()) {
 
             MutualTlsTokenProvider tokenProvider = MutualTlsTokenProvider.create(
                             oAuthConfiguration(tokenEndpoint.baseUri()), CLIENT_KEYSTORE,
+                            sslContext -> runUnchecked(() -> sslContext.loadTrustMaterial(LOCALHOST.trustStore())),
                             Configurer.notConfigured(), Clock.systemUTC());
 
             assertThat(tokenProvider.getToken(), is("a-token"));

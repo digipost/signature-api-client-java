@@ -25,6 +25,7 @@ import org.apache.hc.core5.http.ParseException;
 import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.http.io.support.ClassicRequestBuilder;
 import org.apache.hc.core5.http.message.BasicNameValuePair;
+import org.apache.hc.core5.ssl.SSLContextBuilder;
 import org.apache.hc.core5.ssl.SSLContexts;
 
 import javax.net.ssl.SSLContext;
@@ -32,6 +33,9 @@ import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.security.KeyStoreException;
+import java.security.NoSuchAlgorithmException;
+import java.security.UnrecoverableKeyException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -76,25 +80,39 @@ public class MutualTlsTokenProvider {
      * Create a token provider which presents the client certificate of the given {@link KeyStoreConfig}.
      * The token endpoint (mIdP) is validated against the JVM's default trust store, not the trust
      * configuration for authenticating to the API with the organization certificate.
-     *
-     * @param commonHttpClientConfiguration shared with the API clients, e.g. User-Agent and proxy
      */
     public static MutualTlsTokenProvider create(
             OAuthConfiguration oAuthConfiguration,
             KeyStoreConfig keyStoreConfig,
-            Configurer<HttpClientBuilder> commonHttpClientConfiguration,
-            Clock clock
-    ) {
+            Configurer<HttpClientBuilder> httpClientConfiguration,
+            Clock clock) {
+        return create(
+                oAuthConfiguration,
+                keyStoreConfig,
+                Configurer.notConfigured(),
+                httpClientConfiguration,
+                clock);
+    }
+
+
+    static MutualTlsTokenProvider create(
+            OAuthConfiguration oAuthConfiguration,
+            KeyStoreConfig keyStoreConfig,
+            Configurer<? super SSLContextBuilder> additionalSslContextConfigurer,
+            Configurer<HttpClientBuilder> httpClientConfiguration,
+            Clock clock) {
+
         Configurer<HttpClientBuilder> tokenClientConfiguration = new ApacheHttpClientBuilderConfigurer()
                 .connectionManager(connectionManager -> connectionManager
-                        .setTlsSocketStrategy(new DefaultClientTlsStrategy(mutualTlsSslContext(keyStoreConfig))))
+                        .setTlsSocketStrategy(new DefaultClientTlsStrategy(mutualTlsSslContext(
+                                Configurer.of((SSLContextBuilder sslContext) -> loadKeyMaterial(sslContext, keyStoreConfig)).andThen(additionalSslContextConfigurer)))))
                 .socketTimeout(Duration.ofSeconds(5))
                 .connectTimeout(Duration.ofSeconds(5))
                 .connectionRequestTimeout(Duration.ofSeconds(5))
                 .responseArrivalTimeout(Duration.ofSeconds(10));
 
         HttpClientBuilder tokenClientBuilder = HttpClientBuilder.create();
-        commonHttpClientConfiguration.andThen(tokenClientConfiguration).applyTo(tokenClientBuilder);
+        httpClientConfiguration.andThen(tokenClientConfiguration).applyTo(tokenClientBuilder);
 
         return new MutualTlsTokenProvider(oAuthConfiguration, tokenClientBuilder.build(), clock);
     }
@@ -104,7 +122,7 @@ public class MutualTlsTokenProvider {
      *
      * @see #create(OAuthConfiguration, KeyStoreConfig, Configurer, Clock)
      */
-    public MutualTlsTokenProvider(OAuthConfiguration tokenRequestConfiguration, HttpClient tokenClient, Clock clock) {
+    MutualTlsTokenProvider(OAuthConfiguration tokenRequestConfiguration, HttpClient tokenClient, Clock clock) {
         this.tokenEndpointUrl = tokenRequestConfiguration.tokenEndpoint();
         this.tokenClient = requireNonNull(tokenClient, "token endpoint HTTP client");
         this.clock = requireNonNull(clock, "clock");
@@ -200,13 +218,25 @@ public class MutualTlsTokenProvider {
         }
     }
 
-    private static SSLContext mutualTlsSslContext(KeyStoreConfig keyStoreConfig) {
+    private static SSLContextBuilder loadKeyMaterial(SSLContextBuilder sslContextBuilder, KeyStoreConfig keyStoreConfig) {
         try {
-            return SSLContexts.custom()
-                    .loadKeyMaterial(
-                            keyStoreConfig.keyStore, keyStoreConfig.privatekeyPassword.toCharArray(),
-                            (aliases, socket) -> keyStoreConfig.alias)
-                    .build();
+            return sslContextBuilder.loadKeyMaterial(
+                    keyStoreConfig.keyStore,
+                    keyStoreConfig.privatekeyPassword.toCharArray(),
+                    (aliases, socket) -> keyStoreConfig.alias);
+        } catch (UnrecoverableKeyException | NoSuchAlgorithmException | KeyStoreException e) {
+            throw new KeyException(
+                    "Unable to load key material (alias=" + keyStoreConfig.alias + ") into SSLContext " +
+                    "used to authenticate with the token endpoint, because " +
+                    e.getClass().getSimpleName() + ": '" + e.getMessage() + "'", e);
+        }
+    }
+
+    private static SSLContext mutualTlsSslContext(Configurer<? super SSLContextBuilder> sslContextConfigurer) {
+        try {
+            SSLContextBuilder sslContextBuilder = SSLContexts.custom();
+            sslContextConfigurer.applyTo(sslContextBuilder);
+            return sslContextBuilder.build();
         } catch (Exception e) {
             throw new KeyException(
                     "Unable to create the SSLContext used to authenticate with the token endpoint, because " +

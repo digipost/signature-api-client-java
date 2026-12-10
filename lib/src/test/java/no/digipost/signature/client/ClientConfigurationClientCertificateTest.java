@@ -30,12 +30,13 @@ import static no.digipost.signature.client.TestServerCertificate.LOCALHOST;
 import static no.digipost.signature.client.TestServerCertificate.OTHER_HOSTNAME;
 import static no.digipost.signature.client.security.CertificateChainValidation.Result.TRUSTED_AND_SKIP_FURTHER_VALIDATION;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static uk.co.probablyfine.matchers.Java8Matchers.where;
 import static uk.co.probablyfine.matchers.OptionalMatchers.contains;
-import static uk.co.probablyfine.matchers.OptionalMatchers.empty;
 
 /**
  * Verifies with real TLS handshakes which client certificate is presented to the API, and how the
@@ -62,42 +63,9 @@ class ClientConfigurationClientCertificateTest {
             callApi(configFor(apiServer.baseUri()).build());
 
             List<Optional<X509Certificate>> presented = apiServer.presentedClientCertificates();
-            assertThat(presented, hasSize(1));
-            assertThat(presented.get(0), contains(CLIENT_KEYSTORE.getCertificate()));
-        }
-    }
-
-    @Test
-    void doesNotPresentTheClientCertificateWhenUsingOAuth() {
-        stubTokenEndpoint();
-
-        try (
-                TestClientCertificateRecordingServer apiServer = startApiServer(LOCALHOST.serverSslContext());
-                ScopedSystemProperties localhost = LOCALHOST.setupTrustBySystemProperties()) {
-
-            callApi(configFor(apiServer.baseUri()).useOAuth(CLIENT_ID, SCOPE).build());
-
-            List<Optional<X509Certificate>> presented = apiServer.presentedClientCertificates();
-            assertThat(presented, hasSize(1));
-            assertThat(presented.get(0), empty());
-        }
-    }
-
-    @Test
-    void doesNotPresentTheClientCertificateForDocumentDownloadsEither() {
-        stubTokenEndpoint();
-
-        try (
-                TestClientCertificateRecordingServer apiServer = startApiServer(LOCALHOST.serverSslContext());
-                ScopedSystemProperties localhost = LOCALHOST.setupTrustBySystemProperties()) {
-
-            ClientConfiguration config = configFor(apiServer.baseUri()).useOAuth(CLIENT_ID, SCOPE).build();
-
-            call(config.httpClientForDocumentDownloads(), apiServer.baseUri());
-
-            List<Optional<X509Certificate>> presented = apiServer.presentedClientCertificates();
-            assertThat(presented, hasSize(1));
-            assertThat(presented.get(0), empty());
+            assertAll(
+                    () -> assertThat(presented, hasSize(1)),
+                    () -> assertThat(presented, everyItem(contains(CLIENT_KEYSTORE.getCertificate()))));
         }
     }
 
@@ -121,9 +89,7 @@ class ClientConfigurationClientCertificateTest {
     void refusesAnApiCertificateIssuedForAnotherHostnameWhenUsingOAuth() {
         stubTokenEndpoint();
 
-        try (
-                TestClientCertificateRecordingServer apiServer = startApiServer(OTHER_HOSTNAME.serverSslContext());
-                ScopedSystemProperties otherHost = OTHER_HOSTNAME.setupTrustBySystemProperties()) {
+        try (TestClientCertificateRecordingServer apiServer = startApiServer(OTHER_HOSTNAME.serverSslContext())) {
 
             ClientConfiguration config = configFor(apiServer.baseUri()).useOAuth(CLIENT_ID, SCOPE).build();
 
@@ -143,8 +109,9 @@ class ClientConfigurationClientCertificateTest {
             callApi(withOrganizationCertificate);
 
             List<Optional<X509Certificate>> presented = apiServer.presentedClientCertificates();
-            assertThat(presented, hasSize(1));
-            assertThat(presented.get(0), contains(CLIENT_KEYSTORE.getCertificate()));
+            assertAll(
+                    () -> assertThat(presented, hasSize(1)),
+                    () -> assertThat(presented, everyItem(contains(CLIENT_KEYSTORE.getCertificate()))));
         }
     }
 

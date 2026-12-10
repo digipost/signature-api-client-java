@@ -63,50 +63,27 @@ public enum TestServerCertificate {
         }
     }
 
-    /**
-     * Replace the JVM's default trust store with one trusting only this certificate.
-     * <p>
-     *
-     * See also:
-     * <a href="https://docs.oracle.com/javase/8/docs/technotes/guides/security/jsse/JSSERefGuide.html#InstallationAndCustomization">
-     *   Java Secure Socket Extension (JSSE) Reference Guide - Customizing JSSE
-     * </a>
-     *
-     * @return The {@link ScopedSystemProperties} representing the modified system properties,
-     *         which should be {@link ScopedSystemProperties#close() closed} when the
-     *         properties are no longer needed.
-     */
-    public ScopedSystemProperties setupTrustBySystemProperties() {
-        Path trustStore = trustStoreContaining(certificate());
-        return new ScopedSystemProperties(
-                "javax.net.ssl.trustStore", trustStore.toAbsolutePath().toString(),
-                "javax.net.ssl.trustStoreType", "JKS",
-                "javax.net.ssl.trustStorePassword", PASSWORD
-                );
-    }
-
-
-    private KeyStore keyStore() {
-        try (InputStream pkcs12 = TestServerCertificate.class.getResourceAsStream(keyStoreResource)) {
-            KeyStore keyStore = KeyStore.getInstance("PKCS12");
-            keyStore.load(pkcs12, PASSWORD.toCharArray());
-            return keyStore;
-        } catch (IOException | GeneralSecurityException e) {
-            throw asUnchecked(e);
-        }
-    }
-
-    private static Path trustStoreContaining(Certificate trusted) {
+    public Path trustStore() {
         try {
             Path trustStoreFile = Files.createTempFile("test-truststore", ".jks");
             trustStoreFile.toFile().deleteOnExit();
             try (OutputStream out = Files.newOutputStream(trustStoreFile)) {
                 KeyStore trustStore = KeyStore.getInstance("JKS");
                 trustStore.load(null, null);
-                trustStore.setCertificateEntry("trusted", trusted);
+                trustStore.setCertificateEntry("trusted", certificate());
                 trustStore.store(out, PASSWORD.toCharArray());
             }
             return trustStoreFile;
+        } catch (IOException | GeneralSecurityException e) {
+            throw asUnchecked(e);
+        }
+    }
+
+    private KeyStore keyStore() {
+        try (InputStream pkcs12 = TestServerCertificate.class.getResourceAsStream(keyStoreResource)) {
+            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+            keyStore.load(pkcs12, PASSWORD.toCharArray());
+            return keyStore;
         } catch (IOException | GeneralSecurityException e) {
             throw asUnchecked(e);
         }
